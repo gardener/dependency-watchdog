@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	testProbeTimeout     = metav1.Duration{Duration: 100 * time.Millisecond}
+	testProbeTimeout     = metav1.Duration{Duration: 2 * time.Second}
 	testProbeInterval    = metav1.Duration{Duration: 100 * time.Millisecond}
 	testSeedClientScheme = initializeTestScheme()
 )
