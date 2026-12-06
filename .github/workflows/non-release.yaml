@@ -19,7 +19,7 @@ jobs:
       id-token: write
 
   component-descriptor:
-    uses: gardener/cc-utils/.github/workflows/post-build.yaml@master
+    uses: gardener/cc-utils/.github/workflows/post-build.yaml@aeb3472e8b52a2d21a851897a5a8cb535d4e2a8d # master
     needs:
       - build
     permissions:

@@ -24,7 +24,7 @@ jobs:
 
   release-to-github-and-bump:
     if: github.ref_name == 'master' || startsWith(github.ref_name, 'rel-v')
-    uses: gardener/cc-utils/.github/workflows/release.yaml@master
+    uses: gardener/cc-utils/.github/workflows/release.yaml@aeb3472e8b52a2d21a851897a5a8cb535d4e2a8d # master
     needs:
       - build
     secrets: inherit
