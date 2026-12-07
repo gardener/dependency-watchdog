@@ -57,6 +57,8 @@ func TestScalerSuite(t *testing.T) {
 		{"test scale down then scale up when ignore scaling annotation is present", testScaleDownThenScaleUpWhenIgnoreScalingAnnotationIsPresent},
 		{"test scale up should not happen if current replica count is positive", testResourceShouldNotScaleUpIfCurrentReplicaCountIsPositive},
 		{"test scale up when replica annotation has invalid value", testScaleUpShouldReturnErrorWhenReplicasAnnotationsHasInvalidValue},
+		{"test infra auth error hold scaler sets the infra-auth-scaledown annotation and holds at 0", testInfraAuthScaleDownSetsAnnotationAndHoldsAtZero},
+		{"test normal scaler skips a resource held by infra auth error and preserves meltdown", testNormalScalerSkipsResourceHeldByInfraAuthError},
 	}
 	for _, test := range tests {
 		test := test
@@ -162,6 +164,58 @@ func testScaleDownThenScaleUpWhenIgnoreScalingAnnotationIsPresent(t *testing.T) 
 		g.Expect(err).ToNot(HaveOccurred())
 	}
 	t.Log("scale down then scale up when ignore scaling annotation is present test finished")
+}
+
+// testInfraAuthScaleDownSetsAnnotationAndHoldsAtZero verifies that a scaler created with WithInfraAuthScaleDown scales
+// the flagged resources to 0 and sets the InfraAuthScaleDownActive annotation alongside the replicas annotation, and
+// that it does NOT set the meltdown-protection annotation (that is reserved for genuine lease meltdowns).
+func testInfraAuthScaleDownSetsAnnotationAndHoldsAtZero(t *testing.T) {
+	g := NewWithT(t)
+	// Flag MCM and CA; KCM is intentionally not part of this scaler (the controller filters the subset upstream).
+	infoMCM := createTestDeploymentDependentResourceInfo(mcmObjectRef.Name, 1, 0, nil, pointer.Duration(0*time.Second), false)
+	infoCA := createTestDeploymentDependentResourceInfo(caObjectRef.Name, 2, 0, nil, pointer.Duration(0*time.Second), true)
+	holdScaler := createInfraAuthHoldScaler(g, []papi.DependentResourceInfo{infoMCM, infoCA})
+
+	createDeployment(g, namespace, mcmObjectRef.Name, deploymentImageName, 2, nil)
+	createDeployment(g, namespace, caObjectRef.Name, deploymentImageName, 3, nil)
+
+	err := holdScaler.ScaleDown(context.Background())
+	g.Expect(err).ToNot(HaveOccurred())
+
+	for _, name := range []string{mcmObjectRef.Name, caObjectRef.Name} {
+		deploy := matchSpecReplicas(g, namespace, name, 0)
+		g.Expect(deploy.ObjectMeta.Annotations).ToNot(HaveKey(papi.MeltdownProtectionActive))
+		g.Expect(deploy.ObjectMeta.Annotations).To(HaveKey(replicasAnnotationKey))
+		g.Expect(deploy.ObjectMeta.Annotations).To(HaveKey(papi.InfraAuthScaleDownActive))
+	}
+	t.Log("infra auth error scale down test finished")
+}
+
+// testNormalScalerSkipsResourceHeldByInfraAuthError verifies that the node-lease prober's normal scaler leaves a
+// resource carrying the InfraAuthScaleDownActive annotation untouched: it does not scale it up.
+func testNormalScalerSkipsResourceHeldByInfraAuthError(t *testing.T) {
+	g := NewWithT(t)
+	probeCfg := createProbeConfig(nil)
+	normalScaler := createDefaultScaler(g, probeCfg.DependentResourceInfos)
+
+	// MCM is held: at 0 replicas and carrying the infra-auth-scaledown marker (and the replicas annotation), as left by
+	// the hold scaler. There is no meltdown-protection annotation on the infra-auth hold. KCM and CA are healthy at 1
+	// replica with no annotations.
+	heldAnnotations := map[string]string{
+		papi.InfraAuthScaleDownActive: "",
+		replicasAnnotationKey:         "2",
+	}
+	createDeployment(g, namespace, mcmObjectRef.Name, deploymentImageName, 0, heldAnnotations)
+	createDeployment(g, namespace, kcmObjectRef.Name, deploymentImageName, 1, nil)
+	createDeployment(g, namespace, caObjectRef.Name, deploymentImageName, 1, nil)
+
+	err := normalScaler.ScaleUp(context.Background())
+	g.Expect(err).ToNot(HaveOccurred())
+
+	// MCM must remain held: still 0 replicas, infra-auth marker preserved.
+	heldMCM := matchSpecReplicas(g, namespace, mcmObjectRef.Name, 0)
+	g.Expect(heldMCM.ObjectMeta.Annotations).To(HaveKey(papi.InfraAuthScaleDownActive))
+	t.Log("normal scaler skip-on-infra-auth-hold test finished")
 }
 
 func testScalingWhenMandatoryResourceNotFound(t *testing.T) {
@@ -407,6 +461,15 @@ func createScaler(g *WithT, dependentResourceInfos []papi.DependentResourceInfo,
 	ds := NewScaler(namespace, dependentResourceInfos, kindTestEnv.GetClient(), scalesGetter, scalerTestLogger,
 		withResourceCheckTimeout(resCheckTimeout), withResourceCheckInterval(resCheckInterval), withScaleResourceBackOff(scaleResBackoff))
 	return ds
+}
+
+func createInfraAuthHoldScaler(g *WithT, dependentResourceInfos []papi.DependentResourceInfo) Scaler {
+	cfg := kindTestEnv.GetRestConfig()
+	scalesGetter, err := util.CreateScalesGetter(cfg)
+	g.Expect(err).ToNot(HaveOccurred())
+	return NewScaler(namespace, dependentResourceInfos, kindTestEnv.GetClient(), scalesGetter, scalerTestLogger,
+		withResourceCheckTimeout(defaultTestResourceCheckTimeout), withResourceCheckInterval(defaultTestResourceCheckInterval),
+		withScaleResourceBackOff(defaultTestScaleResourceBackoff), WithInfraAuthScaleDown())
 }
 
 func createDeployment(g *WithT, namespace, name, deploymentImageName string, replicas int32, annotations map[string]string) {

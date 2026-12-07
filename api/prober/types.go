@@ -12,6 +12,12 @@ import (
 const (
 	// MeltdownProtectionActive annotation captures if the DWD is active on a resource so that shoot reconciliation can ignore this resource from scaling up.
 	MeltdownProtectionActive = "dependency-watchdog.gardener.cloud/meltdown-protection-active"
+	// InfraAuthScaleDownActive marks a resource that DWD has scaled down and is holding at 0 because the shoot reported a
+	// non-retryable infra auth/authn error (ERR_INFRA_UNAUTHORIZED or ERR_INFRA_UNAUTHENTICATED). It is consumed only by DWD:
+	// the node-lease prober must skip any resource carrying this annotation and not scale it. Unlike MeltdownProtectionActive
+	// this annotation is NOT read by gardener; the hold relies on gardener's deploy step for the flagged controllers being
+	// gated behind the (failing) infrastructure reconciliation, so gardener does not scale them back up while it is set.
+	InfraAuthScaleDownActive = "dependency-watchdog.gardener.cloud/infra-auth-scaledown"
 )
 
 // Config provides typed access to prober configuration

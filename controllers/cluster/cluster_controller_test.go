@@ -23,12 +23,15 @@ import (
 	"go.uber.org/zap/zapcore"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
+	papi "github.com/gardener/dependency-watchdog/api/prober"
 	proberpackage "github.com/gardener/dependency-watchdog/internal/prober"
 	testutil "github.com/gardener/dependency-watchdog/internal/test"
 	"github.com/gardener/dependency-watchdog/internal/util"
 	gardencorev1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	gardenerv1alpha1 "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -179,6 +182,7 @@ func testProberSharedEnvTest(t *testing.T) {
 		{"prober should start with correct worker node conditions mapping", testShootWorkerNodeConditions},
 		{"shoot NodeMonitorGracePeriod below default falls back to default", testShootNodeMonitorGracePeriodBelowDefault},
 		{"prober restarts when shoot NodeMonitorGracePeriod changes", testShootKCMNodeMonitorGracePeriodUpdate},
+		{"infra auth error holds flagged resources down and releases on recovery", testInfraAuthErrorScaleDownAndRecovery},
 	}
 
 	for _, test := range tests {
@@ -352,6 +356,123 @@ func setShootLastOperationStatus(cluster *gardenerv1alpha1.Cluster, shoot *garde
 	cluster.Spec.Shoot = runtime.RawExtension{
 		Object: shoot,
 	}
+}
+
+func setShootLastErrorCodes(cluster *gardenerv1alpha1.Cluster, shoot *gardencorev1beta1.Shoot, codes ...gardencorev1beta1.ErrorCode) {
+	if len(codes) == 0 {
+		shoot.Status.LastErrors = nil
+	} else {
+		shoot.Status.LastErrors = []gardencorev1beta1.LastError{{Description: "infra auth error", Codes: codes}}
+	}
+	cluster.Spec.Shoot = runtime.RawExtension{
+		Object: shoot,
+	}
+}
+
+func createDeploymentForTest(g *WithT, crClient client.Client, namespace, name string) {
+	deploy := testutil.GenerateDeployment(name, namespace, "nginx:1.14.2", 2, nil)
+	g.Expect(crClient.Create(context.Background(), deploy)).To(Succeed())
+}
+
+func getDeployment(g *WithT, crClient client.Client, namespace, name string) *appsv1.Deployment {
+	deploy := &appsv1.Deployment{}
+	g.Expect(crClient.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: name}, deploy)).To(Succeed())
+	return deploy
+}
+
+// testInfraAuthErrorScaleDownAndRecovery verifies that when the shoot reports a non-retryable infra auth error, the
+// flagged dependent resources (MCM, CA) are scaled down to 0 and annotated for the hold, KCM is left untouched, and the
+// prober remains registered. When the error clears, the InfraAuthScaleDownActive marker is removed.
+func testInfraAuthErrorScaleDownAndRecovery(g *WithT, crClient client.Client, reconciler *Reconciler) {
+	ctx := context.Background()
+	// The feature only acts on "ondemand" shoots, so the domain must contain "ondemand".
+	cluster, shoot, err := testutil.NewClusterBuilder().WithWorkerCount(1).WithDNSDomain("api.shoot--test.ondemand.example.com").Build()
+	g.Expect(err).ToNot(HaveOccurred())
+	namespace := cluster.Name
+
+	// The shoot control namespace and the dependent deployments must exist for the scaler to act on them.
+	g.Expect(crClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})).To(Succeed())
+	createDeploymentForTest(g, crClient, namespace, "machine-controller-manager")
+	createDeploymentForTest(g, crClient, namespace, "cluster-autoscaler")
+	createDeploymentForTest(g, crClient, namespace, "kube-controller-manager")
+
+	// Shoot is reconciling successfully but reports an infra auth error.
+	setShootLastOperationStatus(cluster, shoot, gardencorev1beta1.LastOperationTypeReconcile, gardencorev1beta1.LastOperationStateSucceeded)
+	setShootLastErrorCodes(cluster, shoot, gardencorev1beta1.ErrorInfraUnauthorized)
+	createCluster(g, crClient, cluster)
+
+	result, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: namespace}})
+	g.Expect(err).ToNot(HaveOccurred())
+	// While the hold is active the reconcile requeues to re-assert it, since a failed shoot emits no further events.
+	g.Expect(result.RequeueAfter).To(Equal(infraAuthErrorRequeueInterval), "hold reconcile should requeue to re-assert the hold")
+
+	// MCM and CA are held: scaled to 0 and carrying all three annotations.
+	for _, name := range []string{"machine-controller-manager", "cluster-autoscaler"} {
+		deploy := getDeployment(g, crClient, namespace, name)
+		g.Expect(*deploy.Spec.Replicas).To(Equal(int32(0)), "resource %s should be scaled down to 0", name)
+		g.Expect(deploy.Annotations).To(HaveKey(papi.InfraAuthScaleDownActive), "resource %s should carry the infra-auth-scaledown marker", name)
+		g.Expect(deploy.Annotations).ToNot(HaveKey(papi.MeltdownProtectionActive), "resource %s must not carry the meltdown-protection annotation on the infra-auth hold", name)
+		g.Expect(deploy.Annotations).To(HaveKey("dependency-watchdog.gardener.cloud/replicas"), "resource %s should carry the replicas annotation", name)
+	}
+	// KCM is untouched: not flagged, so neither scaled nor annotated.
+	kcm := getDeployment(g, crClient, namespace, "kube-controller-manager")
+	g.Expect(*kcm.Spec.Replicas).To(Equal(int32(2)), "kube-controller-manager should not be scaled down")
+	g.Expect(kcm.Annotations).ToNot(HaveKey(papi.InfraAuthScaleDownActive))
+	// The prober must keep running during the hold.
+	proberShouldBePresent(g, reconciler, cluster, defaultKCMNodeMonitorGracePeriod, util.GetEffectiveNodeConditionsForWorkers(shoot))
+
+	// An operator (or any external actor) manually scales MCM back up while the shoot is still failing. A subsequent
+	// reconcile must re-assert the hold and scale it back down to 0.
+	mcm := getDeployment(g, crClient, namespace, "machine-controller-manager")
+	mcm.Spec.Replicas = ptr.To(int32(2))
+	g.Expect(crClient.Update(ctx, mcm)).To(Succeed())
+	result, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: namespace}})
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(result.RequeueAfter).To(Equal(infraAuthErrorRequeueInterval))
+	reassertedMCM := getDeployment(g, crClient, namespace, "machine-controller-manager")
+	g.Expect(*reassertedMCM.Spec.Replicas).To(Equal(int32(0)), "manually scaled-up MCM should be re-scaled down to 0 while the hold is active")
+	g.Expect(reassertedMCM.Annotations).To(HaveKey(papi.InfraAuthScaleDownActive))
+
+	// Recovery (issue-1 case): the infra auth error code clears, but the shoot is still Failed for an unrelated reason.
+	// The hold is tied to the infra auth error specifically, not to overall reconcile success, so it must be RELEASED
+	// now rather than held hostage to the unrelated failure.
+	// Note: the manager is running and reconciles the cluster on the watch event too, so we assert the end state
+	// (marker removed) with Eventually rather than the RequeueAfter of one specific explicit Reconcile call — which
+	// reconcile instance observes and clears the marker is racy and not part of the contract.
+	setShootLastOperationStatus(cluster, shoot, gardencorev1beta1.LastOperationTypeReconcile, gardencorev1beta1.LastOperationStateFailed)
+	setShootLastErrorCodes(cluster, shoot)
+	updateCluster(g, crClient, cluster)
+	_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: namespace}})
+	g.Expect(err).ToNot(HaveOccurred())
+	for _, name := range []string{"machine-controller-manager", "cluster-autoscaler"} {
+		g.Eventually(func() bool {
+			deploy := getDeployment(g, crClient, namespace, name)
+			_, held := deploy.Annotations[papi.InfraAuthScaleDownActive]
+			return held
+		}, 10*time.Second, time.Second).Should(BeFalse(), "resource %s hold must be released once the infra auth error clears, even if the shoot is still failing for another reason", name)
+	}
+
+	// Non-ondemand gate: flip the domain to a non-"ondemand" value and report an infra auth error. The feature must be
+	// a complete no-op — no requeue, and no infra-auth-scaledown marker is applied to MCM/CA.
+	shoot.Spec.DNS = &gardencorev1beta1.DNS{Domain: ptr.To("api.shoot--test.example.com")}
+	setShootLastOperationStatus(cluster, shoot, gardencorev1beta1.LastOperationTypeReconcile, gardencorev1beta1.LastOperationStateFailed)
+	setShootLastErrorCodes(cluster, shoot, gardencorev1beta1.ErrorInfraUnauthorized)
+	updateCluster(g, crClient, cluster)
+	result, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: namespace}})
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(result.RequeueAfter).To(BeZero(), "non-ondemand shoot must not trigger the infra-auth requeue")
+	g.Consistently(func() bool {
+		for _, name := range []string{"machine-controller-manager", "cluster-autoscaler"} {
+			deploy := getDeployment(g, crClient, namespace, name)
+			if _, held := deploy.Annotations[papi.InfraAuthScaleDownActive]; held {
+				return true
+			}
+		}
+		return false
+	}, 3*time.Second, time.Second).Should(BeFalse(), "non-ondemand shoot must never get the infra-auth-scaledown marker")
+
+	deleteClusterAndCheckIfProberRemoved(g, crClient, reconciler, cluster)
+	g.Expect(client.IgnoreNotFound(crClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))).To(Succeed())
 }
 
 func testShootCreationNotComplete(g *WithT, crClient client.Client, reconciler *Reconciler) {
