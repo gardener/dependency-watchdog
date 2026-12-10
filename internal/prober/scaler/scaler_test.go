@@ -57,7 +57,7 @@ func TestScalerSuite(t *testing.T) {
 		{"test scale down then scale up when ignore scaling annotation is present", testScaleDownThenScaleUpWhenIgnoreScalingAnnotationIsPresent},
 		{"test scale up should not happen if current replica count is positive", testResourceShouldNotScaleUpIfCurrentReplicaCountIsPositive},
 		{"test scale up when replica annotation has invalid value", testScaleUpShouldReturnErrorWhenReplicasAnnotationsHasInvalidValue},
-		{"test infra auth error hold scaler sets the infra-auth-scaledown annotation and holds at 0", testInfraAuthScaleDownSetsAnnotationAndHoldsAtZero},
+		{"test infra auth hold scaler scales MCM and CA to 0 and sets InfraAuthScaleDownActive, not MeltdownProtectionActive", testInfraAuthScaleDownSetsAnnotationAndHoldsAtZero},
 		{"test normal scaler skips a resource held by infra auth error and preserves meltdown", testNormalScalerSkipsResourceHeldByInfraAuthError},
 	}
 	for _, test := range tests {

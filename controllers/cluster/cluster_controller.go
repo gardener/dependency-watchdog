@@ -45,10 +45,8 @@ const controllerName = "cluster"
 // stuck in a failed reconciliation produces no further updates). Hardcoded: this is a temporary feature.
 const infraAuthErrorRequeueInterval = 10 * time.Minute
 
-// infraAuthScaleDownTimeout bounds a SINGLE scale API operation (fetching the /scale subresource and issuing the
-// scale update) for each held resource; it is not an overall "keep trying" budget. Persistence of the hold comes from
-// the infraAuthErrorRequeueInterval re-assertion, not from this timeout. 45s matches the scale-down timeout used in
-// the prober configs.
+// infraAuthScaleDownTimeout is the per-resource deadline for the scale subresource fetch and scale update of each
+// held resource. 45s matches the scale-down timeout used in the prober configs.
 const infraAuthScaleDownTimeout = 45 * time.Second
 
 // Reconciler reconciles a Cluster object
@@ -175,11 +173,11 @@ func (r *Reconciler) reconcileInfraAuthErrorScaleDown(ctx context.Context, names
 		return false, nil
 	}
 
-	infraAuthErrorResourceInfos := infraAuthErrorResourceInfos()
+	resourceInfos := infraAuthErrorResourceInfos()
 
 	if hasInfraAuthError(shoot) {
-		logger.Info("Shoot reports an infra auth/authn error, scaling down and holding dependent resources", "resourceCount", len(infraAuthErrorResourceInfos))
-		holdScaler := scaler.NewScaler(namespace, infraAuthErrorResourceInfos, r.Client, r.ScaleGetter, logger, scaler.WithInfraAuthScaleDown())
+		logger.Info("Shoot reports an infra auth/authn error, scaling down and holding dependent resources", "resourceCount", len(resourceInfos))
+		holdScaler := scaler.NewScaler(namespace, resourceInfos, r.Client, r.ScaleGetter, logger, scaler.WithInfraAuthScaleDown())
 		if err := holdScaler.ScaleDown(ctx); err != nil {
 			return true, fmt.Errorf("failed to scale down resources on infra auth error for namespace %s: %w", namespace, err)
 		}
@@ -191,7 +189,7 @@ func (r *Reconciler) reconcileInfraAuthErrorScaleDown(ctx context.Context, names
 	// hostage to that unrelated failure). Removing the InfraAuthScaleDownActive marker lets the node-lease prober manage
 	// the resource again, and gardener's now-ungated deploy step restores its replicas.
 	// As a safety net requeue once more to re-check for a quickly-returning error even without a Cluster event.
-	released, err := r.releaseInfraAuthErrorHold(ctx, namespace, infraAuthErrorResourceInfos, logger)
+	released, err := r.releaseInfraAuthErrorHold(ctx, namespace, resourceInfos, logger)
 	return released, err
 }
 

@@ -89,12 +89,11 @@ func (r *resScaler) scale(ctx context.Context) error {
 		return nil
 	}
 
-	// If the resource is currently held down due to a shoot infra auth/authn error, the node-lease prober must leave it
-	// untouched: it must not scale the resource (a lease-driven scale-up would defeat the hold). The hold is kept purely
-	// by DWD scaling the resource to 0 and re-asserting it; gardener does not scale the flagged controllers back up while
-	// the infrastructure reconciliation is failing. The infra-auth-error hold is released by the cluster controller
-	// (which removes InfraAuthScaleDownActive once the error clears), after which the prober resumes managing the
-	// resource normally. The hold scaler itself sets this annotation during its scale-down, so it must not skip here.
+	// The hold scaler (infraAuthScaleDown=true) must pass through unconditionally since it is the
+	// actor setting this annotation and must be able to re-assert the scale-down on every requeue.
+	// All other scalers (the normal node-lease prober) must leave a held resource alone: scaling
+	// it up would defeat the hold, which is released only by the cluster controller removing the
+	// InfraAuthScaleDownActive annotation once the infra auth error clears.
 	if !r.opts.infraAuthScaleDown && hasInfraAuthScaleDownActive(resourceAnnot) {
 		r.logger.Info("Scaling skipped as resource is held down due to a shoot infra auth error", "resource", r.resourceInfo.ref.Name, "annotation", papi.InfraAuthScaleDownActive)
 		return nil

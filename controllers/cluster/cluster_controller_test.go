@@ -392,9 +392,9 @@ func testInfraAuthErrorScaleDownAndRecovery(g *WithT, crClient client.Client, re
 
 	// The shoot control namespace and the dependent deployments must exist for the scaler to act on them.
 	g.Expect(crClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})).To(Succeed())
-	createDeploymentForTest(g, crClient, namespace, "machine-controller-manager")
-	createDeploymentForTest(g, crClient, namespace, "cluster-autoscaler")
-	createDeploymentForTest(g, crClient, namespace, "kube-controller-manager")
+	createDeploymentForTest(g, crClient, namespace, testutil.MCMDeploymentName)
+	createDeploymentForTest(g, crClient, namespace, testutil.CADeploymentName)
+	createDeploymentForTest(g, crClient, namespace, testutil.KCMDeploymentName)
 
 	// Shoot is reconciling successfully but reports an infra auth error.
 	setShootLastOperationStatus(cluster, shoot, gardencorev1beta1.LastOperationTypeReconcile, gardencorev1beta1.LastOperationStateSucceeded)
