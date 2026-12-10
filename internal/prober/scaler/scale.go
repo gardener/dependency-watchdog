@@ -89,6 +89,16 @@ func (r *resScaler) scale(ctx context.Context) error {
 		return nil
 	}
 
+	// The hold scaler (infraAuthScaleDown=true) must pass through unconditionally since it is the
+	// actor setting this annotation and must be able to re-assert the scale-down on every requeue.
+	// All other scalers (the normal node-lease prober) must leave a held resource alone: scaling
+	// it up would defeat the hold, which is released only by the cluster controller removing the
+	// InfraAuthScaleDownActive annotation once the infra auth error clears.
+	if !r.opts.infraAuthScaleDown && hasInfraAuthScaleDownActive(resourceAnnot) {
+		r.logger.Info("Scaling skipped as resource is held down due to a shoot infra auth error", "resource", r.resourceInfo.ref.Name, "annotation", papi.InfraAuthScaleDownActive)
+		return nil
+	}
+
 	_, scaleSubRes, err := util.GetScaleResource(ctx, r.client, r.scaler, r.logger, r.resourceInfo.ref, r.resourceInfo.timeout)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
@@ -153,7 +163,19 @@ func (r *resScaler) updateResourceAndScale(ctx context.Context, scaleSubRes *aut
 	// update the annotation capturing the current spec.replicas as the annotation value if the operation is scale down.
 	// This allows restoration of the resource to the same replica count when a subsequent scale up operation is triggered.
 	if r.resourceInfo.operation == scaleDown {
-		patchBytes := fmt.Appendf(nil, "{\"metadata\":{\"annotations\":{\"%s\":\"%s\", \"%s\":\"%s\"}}}", replicasAnnotationKey, strconv.Itoa(int(scaleSubRes.Spec.Replicas)), papi.MeltdownProtectionActive, "")
+		var patchBytes []byte
+		if r.opts.infraAuthScaleDown {
+			// For the infra-auth-error hold, set InfraAuthScaleDownActive in the same patch as (and therefore before) the
+			// replica update below, so the concurrently-running node-lease prober never observes a 0-replica resource that
+			// is not yet marked as held and tries to scale it back up. Deliberately do NOT set MeltdownProtectionActive:
+			// that annotation is reserved for genuine lease meltdowns, and gardener would then keep the resource at 0 with
+			// no notion of the infra error clearing. It is not needed here because gardener's deploy step for the flagged
+			// controllers (MCM, CA) is gated behind the infrastructure reconciliation, which is failing during an infra
+			// auth error, so gardener never scales them back up while the hold is active.
+			patchBytes = fmt.Appendf(nil, "{\"metadata\":{\"annotations\":{\"%s\":\"%s\", \"%s\":\"%s\"}}}", replicasAnnotationKey, strconv.Itoa(int(scaleSubRes.Spec.Replicas)), papi.InfraAuthScaleDownActive, "")
+		} else {
+			patchBytes = fmt.Appendf(nil, "{\"metadata\":{\"annotations\":{\"%s\":\"%s\", \"%s\":\"%s\"}}}", replicasAnnotationKey, strconv.Itoa(int(scaleSubRes.Spec.Replicas)), papi.MeltdownProtectionActive, "")
+		}
 		err := util.PatchResourceAnnotations(ctx, r.client, r.namespace, r.resourceInfo.ref, patchBytes)
 		if err != nil {
 			r.logger.Error(err, "Failed to update annotation to capture the current replicas before scaling it down")
@@ -226,6 +248,13 @@ func ignoreScaling(annotations map[string]string) bool {
 
 func hasMeltdownProtectionEnabled(annotations map[string]string) bool {
 	if _, ok := annotations[papi.MeltdownProtectionActive]; ok {
+		return true
+	}
+	return false
+}
+
+func hasInfraAuthScaleDownActive(annotations map[string]string) bool {
+	if _, ok := annotations[papi.InfraAuthScaleDownActive]; ok {
 		return true
 	}
 	return false
