@@ -25,6 +25,12 @@ const (
 	// replicasAnnotationKey is the key for an annotation whose value captures the current spec.replicas prior to scale down for that resource.
 	// This is used when DWD attempts to restore the state of the resource it scale down.
 	replicasAnnotationKey = "dependency-watchdog.gardener.cloud/replicas"
+	// InfraAuthScaleDownActive marks a resource that DWD has scaled down and is holding at 0 because the shoot reported a
+	// non-retryable infra auth/authn error (ERR_INFRA_UNAUTHORIZED or ERR_INFRA_UNAUTHENTICATED). It is consumed only by DWD:
+	// the node-lease prober must skip any resource carrying this annotation and not scale it. Unlike MeltdownProtectionActive
+	// this annotation is NOT read by gardener (gardener never reaches the deploy steps for the flagged controllers while
+	// infrastructure reconciliation is failing).
+	InfraAuthScaleDownActive = "dependency-watchdog.gardener.cloud/infra-auth-scaledown"
 	// defaultScaleUpReplicas is the default value of number of replicas for a scale-up operation by a probe when the external probe transitions from failed to success.
 	defaultScaleUpReplicas int32 = 1
 	// defaultScaleDownReplicas is the default value of number of replicas for a scale-down operation by a probe when the external probe transitions from success to failed.
@@ -91,11 +97,26 @@ func (r *resScaler) scale(ctx context.Context) error {
 
 	// The hold scaler (infraAuthScaleDown=true) must pass through unconditionally since it is the
 	// actor setting this annotation and must be able to re-assert the scale-down on every requeue.
-	// All other scalers (the normal node-lease prober) must leave a held resource alone: scaling
-	// it up would defeat the hold, which is released only by the cluster controller removing the
-	// InfraAuthScaleDownActive annotation once the infra auth error clears.
-	if !r.opts.infraAuthScaleDown && hasInfraAuthScaleDownActive(resourceAnnot) {
-		r.logger.Info("Scaling skipped as resource is held down due to a shoot infra auth error", "resource", r.resourceInfo.ref.Name, "annotation", papi.InfraAuthScaleDownActive)
+	// The normal node-lease prober must not scale a held resource back UP (that would defeat the hold,
+	// which is released only by the cluster controller removing the InfraAuthScaleDownActive annotation
+	// once the infra auth error clears). A normal scale-DOWN, however, must be allowed to fall through:
+	// if a lease meltdown occurs while the auth hold is active, the prober has independently decided the
+	// resource must stay down and we have to record MeltdownProtectionActive so that protection survives
+	// the eventual release of the auth hold (otherwise gardener, which only honours MeltdownProtectionActive,
+	// would bring the resource back up while the lease meltdown is still ongoing).
+	if !r.opts.infraAuthScaleDown && r.resourceInfo.operation == scaleUp && hasInfraAuthScaleDownActive(resourceAnnot) {
+		// Reaching the scale-up path means the lease probe succeeded (leases are healthy) → no lease meltdown.
+		// Clear a now-stale MeltdownProtectionActive marker if present, but keep the resource down because the
+		// infra auth hold is still active. Leaving the stale meltdown marker would otherwise keep the resource
+		// held after the auth hold is released, since gardener honours only MeltdownProtectionActive.
+		if hasMeltdownProtectionEnabled(resourceAnnot) {
+			r.logger.Info("Removing stale meltdown protection annotation; lease meltdown has cleared but the resource stays down due to the infra auth hold", "resource", r.resourceInfo.ref.Name, "annotation", papi.MeltdownProtectionActive)
+			if err = r.removeMeltdownAnnotations(ctx); err != nil {
+				r.logger.Error(err, "Failed to remove stale meltdown protection annotation while resource is held by infra auth error")
+				return err
+			}
+		}
+		r.logger.Info("Scale-up skipped as resource is held down due to a shoot infra auth error", "resource", r.resourceInfo.ref.Name, "annotation", InfraAuthScaleDownActive)
 		return nil
 	}
 
@@ -121,6 +142,27 @@ func (r *resScaler) scale(ctx context.Context) error {
 			}
 		} else {
 			r.logger.Info("Skipping scale-down for resource as current spec replicas == 0")
+			// The hold scaler must install its marker even when the resource is already at 0 (e.g. a lease meltdown
+			// scaled it down first). Otherwise the hold is never recorded and the normal scaler could scale the
+			// resource back up on the next probe. Re-assert the marker without touching the saved replica count.
+			if r.opts.infraAuthScaleDown && !hasInfraAuthScaleDownActive(resourceAnnot) {
+				r.logger.Info("Resource already at zero replicas; installing infra auth hold marker", "annotation", InfraAuthScaleDownActive)
+				if err = r.addInfraAuthScaleDownAnnotation(ctx); err != nil {
+					r.logger.Error(err, "Failed to set infra auth scale down annotation on an already scaled-down resource")
+					return err
+				}
+			}
+			// The normal lease prober decided to scale this resource down but it is already at 0 (typically because an
+			// infra auth hold scaled it down first). Record MeltdownProtectionActive so the lease meltdown is not lost
+			// when the auth hold is later released: without it gardener would bring the resource back up while the lease
+			// meltdown is still ongoing. The marker coexists with InfraAuthScaleDownActive and preserves the saved replicas.
+			if !r.opts.infraAuthScaleDown && !hasMeltdownProtectionEnabled(resourceAnnot) {
+				r.logger.Info("Resource already at zero replicas; recording meltdown protection for the ongoing lease meltdown", "annotation", papi.MeltdownProtectionActive)
+				if err = r.addMeltdownProtectionAnnotation(ctx); err != nil {
+					r.logger.Error(err, "Failed to set meltdown protection annotation on an already scaled-down resource")
+					return err
+				}
+			}
 		}
 		return nil
 	}
@@ -163,7 +205,7 @@ func (r *resScaler) updateResourceAndScale(ctx context.Context, scaleSubRes *aut
 	// update the annotation capturing the current spec.replicas as the annotation value if the operation is scale down.
 	// This allows restoration of the resource to the same replica count when a subsequent scale up operation is triggered.
 	if r.resourceInfo.operation == scaleDown {
-		var patchBytes []byte
+		var activeAnnotationKey string
 		if r.opts.infraAuthScaleDown {
 			// For the infra-auth-error hold, set InfraAuthScaleDownActive in the same patch as (and therefore before) the
 			// replica update below, so the concurrently-running node-lease prober never observes a 0-replica resource that
@@ -172,10 +214,14 @@ func (r *resScaler) updateResourceAndScale(ctx context.Context, scaleSubRes *aut
 			// no notion of the infra error clearing. It is not needed here because gardener's deploy step for the flagged
 			// controllers (MCM, CA) is gated behind the infrastructure reconciliation, which is failing during an infra
 			// auth error, so gardener never scales them back up while the hold is active.
-			patchBytes = fmt.Appendf(nil, "{\"metadata\":{\"annotations\":{\"%s\":\"%s\", \"%s\":\"%s\"}}}", replicasAnnotationKey, strconv.Itoa(int(scaleSubRes.Spec.Replicas)), papi.InfraAuthScaleDownActive, "")
+			activeAnnotationKey = InfraAuthScaleDownActive
 		} else {
-			patchBytes = fmt.Appendf(nil, "{\"metadata\":{\"annotations\":{\"%s\":\"%s\", \"%s\":\"%s\"}}}", replicasAnnotationKey, strconv.Itoa(int(scaleSubRes.Spec.Replicas)), papi.MeltdownProtectionActive, "")
+			activeAnnotationKey = papi.MeltdownProtectionActive
 		}
+		// A JSON merge patch only touches the keys it names, so adding one hold marker never clears the other: a lease
+		// meltdown and an infra-auth hold can coexist on the same resource. Preserve a replica count that was already
+		// captured by an earlier hold rather than overwriting it with the current (possibly already 0) spec.replicas.
+		patchBytes := buildScaleDownAnnotationPatch(activeAnnotationKey, replicaCountToPersist(annot, scaleSubRes.Spec.Replicas))
 		err := util.PatchResourceAnnotations(ctx, r.client, r.namespace, r.resourceInfo.ref, patchBytes)
 		if err != nil {
 			r.logger.Error(err, "Failed to update annotation to capture the current replicas before scaling it down")
@@ -220,6 +266,53 @@ func (r *resScaler) removeMeltdownAnnotations(ctx context.Context) error {
 	return nil
 }
 
+// addInfraAuthScaleDownAnnotation installs the infra-auth hold marker on a resource that is already at 0 replicas.
+// It is a metadata-only patch (no replica change) and does not touch the saved replicas annotation (if any), so a
+// replica count captured by a prior hold is preserved for the eventual scale-up.
+func (r *resScaler) addInfraAuthScaleDownAnnotation(ctx context.Context) error {
+	patchBytes := fmt.Appendf(nil, "{\"metadata\":{\"annotations\":{\"%s\":\"\"}}}", InfraAuthScaleDownActive)
+	if err := util.PatchResourceAnnotations(ctx, r.client, r.namespace, r.resourceInfo.ref, patchBytes); err != nil {
+		r.logger.Error(err, "Failed to set infra auth scale down annotation")
+		return err
+	}
+	return nil
+}
+
+// addMeltdownProtectionAnnotation installs the meltdown-protection marker on a resource that is already at 0 replicas.
+// It is a metadata-only patch (no replica change) and leaves the saved replicas annotation and any coexisting
+// InfraAuthScaleDownActive marker in place. Used when a lease meltdown is detected for a resource that an infra-auth
+// hold already scaled down, so the meltdown protection survives the release of that hold.
+func (r *resScaler) addMeltdownProtectionAnnotation(ctx context.Context) error {
+	patchBytes := fmt.Appendf(nil, "{\"metadata\":{\"annotations\":{\"%s\":\"\"}}}", papi.MeltdownProtectionActive)
+	if err := util.PatchResourceAnnotations(ctx, r.client, r.namespace, r.resourceInfo.ref, patchBytes); err != nil {
+		r.logger.Error(err, "Failed to set meltdown protection annotation")
+		return err
+	}
+	return nil
+}
+
+// buildScaleDownAnnotationPatch returns a JSON merge patch that records the pre-scale-down replica count and sets the
+// given hold marker (InfraAuthScaleDownActive or MeltdownProtectionActive). Being a merge patch, it leaves any other
+// annotation (including the sibling hold marker) in place.
+func buildScaleDownAnnotationPatch(activeAnnotationKey string, replicas int32) []byte {
+	return fmt.Appendf(nil, "{\"metadata\":{\"annotations\":{\"%s\":\"%s\", \"%s\":\"%s\"}}}", replicasAnnotationKey, strconv.Itoa(int(replicas)), activeAnnotationKey, "")
+}
+
+// replicaCountToPersist returns the replica count to store in the replicas annotation when scaling a resource down.
+// If a previous hold already captured a positive replica count, that value is kept (the current spec.replicas may
+// already be 0 because another hold scaled it down first), otherwise the current spec.replicas is used.
+func replicaCountToPersist(annot map[string]string, currentReplicas int32) int32 {
+	if currentReplicas > 0 {
+		return currentReplicas
+	}
+	if replicasStr, ok := annot[replicasAnnotationKey]; ok {
+		if replicas, err := strconv.Atoi(replicasStr); err == nil && replicas > 0 {
+			return int32(replicas) // #nosec G109 G115 -- number of replicas will not exceed MaxInt32
+		}
+	}
+	return currentReplicas
+}
+
 func (r *resScaler) determineTargetReplicas(annotations map[string]string) (int32, error) {
 	if r.resourceInfo.operation == scaleDown {
 		return defaultScaleDownReplicas, nil
@@ -254,7 +347,7 @@ func hasMeltdownProtectionEnabled(annotations map[string]string) bool {
 }
 
 func hasInfraAuthScaleDownActive(annotations map[string]string) bool {
-	if _, ok := annotations[papi.InfraAuthScaleDownActive]; ok {
+	if _, ok := annotations[InfraAuthScaleDownActive]; ok {
 		return true
 	}
 	return false

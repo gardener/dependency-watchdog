@@ -55,6 +55,13 @@ func NewScaler(namespace string, dependentResourceInfos []papi.DependentResource
 	}
 }
 
+// NewInfraAuthHoldScaler creates a Scaler for the infra-auth-error hold: a scale-down additionally sets the
+// InfraAuthScaleDownActive annotation on each resource to hold it at 0 while the shoot reports a non-retryable infra
+// auth/authn error. This is the only supported way for callers outside this package to obtain a hold scaler.
+func NewInfraAuthHoldScaler(namespace string, dependentResourceInfos []papi.DependentResourceInfo, client client.Client, scalerGetter scalev1.ScalesGetter, logger logr.Logger) Scaler {
+	return NewScaler(namespace, dependentResourceInfos, client, scalerGetter, logger, withInfraAuthScaleDown())
+}
+
 type scaleFlowRunner struct {
 	namespace     string
 	scaleDownFlow *flow.Flow

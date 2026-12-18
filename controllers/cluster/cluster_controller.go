@@ -123,21 +123,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	return ctrl.Result{}, nil
 }
 
-// infraAuthErrorResourceInfos returns the hardcoded set of resources that DWD scales down and holds while a shoot
+// buildInfraAuthScalingTargets returns the hardcoded set of resources that DWD scales down and holds while a shoot
 // reports a non-retryable infra auth/authn error: machine-controller-manager (mandatory) and cluster-autoscaler
 // (optional). This is a deliberately hardcoded, temporary behavior (no config surface) that will be removed once
 // MCM/CA react to infra errors themselves.
-func infraAuthErrorResourceInfos() []papi.DependentResourceInfo {
+func buildInfraAuthScalingTargets() []papi.DependentResourceInfo {
 	return []papi.DependentResourceInfo{
-		newInfraAuthDependentResourceInfo(v1beta1constants.DeploymentNameMachineControllerManager, false),
-		newInfraAuthDependentResourceInfo(v1beta1constants.DeploymentNameClusterAutoscaler, true),
+		newInfraAuthScalingTarget(v1beta1constants.DeploymentNameMachineControllerManager, false),
+		newInfraAuthScalingTarget(v1beta1constants.DeploymentNameClusterAutoscaler, true),
 	}
 }
 
-// newInfraAuthDependentResourceInfo builds a DependentResourceInfo for a Deployment to be held down on an infra auth
+// newInfraAuthScalingTarget builds a DependentResourceInfo for a Deployment to be held down on an infra auth
 // error. Both ScaleUpInfo and ScaleDownInfo are set (non-nil) because scaler.NewScaler builds both the scale-up and
 // scale-down flows and dereferences both; only the scale-down flow is actually run for the hold.
-func newInfraAuthDependentResourceInfo(name string, optional bool) papi.DependentResourceInfo {
+func newInfraAuthScalingTarget(name string, optional bool) papi.DependentResourceInfo {
 	scaleInfo := func(level int) *papi.ScaleInfo {
 		return &papi.ScaleInfo{
 			Level:        level,
@@ -157,27 +157,28 @@ func newInfraAuthDependentResourceInfo(name string, optional bool) papi.Dependen
 	}
 }
 
-// isOnDemandShoot reports whether the shoot's external DNS domain contains "ondemand". The infra-auth hold is only
-// applied to such shoots (temporary, environment-scoped opt-in without any config knob).
-func isOnDemandShoot(shoot *v1beta1.Shoot) bool {
+// isInfraAuthHoldEligible reports whether the shoot is one of the SAP-operated shoots this temporary hold applies to,
+// identified by the "ondemand" marker in its external DNS domain. This is an environment-scoped opt-in (no config knob);
+// the substring identifies SAP-operated shoots and is not a shoot type.
+func isInfraAuthHoldEligible(shoot *v1beta1.Shoot) bool {
 	return shoot.Spec.DNS != nil && shoot.Spec.DNS.Domain != nil && strings.Contains(*shoot.Spec.DNS.Domain, "ondemand")
 }
 
-// reconcileInfraAuthErrorScaleDown scales down and holds MCM/CA at 0 while an "ondemand" shoot reports an infra
-// auth/authn error, and releases the hold as soon as the error code is absent (the hold is tied to the infra auth error
-// specifically, not to overall reconcile success).
+// reconcileInfraAuthErrorScaleDown scales down and holds MCM/CA at 0 while an eligible SAP-operated shoot reports an
+// infra auth/authn error, and releases the hold as soon as the error code is absent (the hold is tied to the infra auth
+// error specifically, not to overall reconcile success).
 // Gardener does not scale the flagged controllers back up while the hold is active because their deploy steps are gated
 // behind the (failing) infrastructure reconciliation.
 func (r *Reconciler) reconcileInfraAuthErrorScaleDown(ctx context.Context, namespace string, shoot *v1beta1.Shoot, logger logr.Logger) (bool, error) {
-	if !isOnDemandShoot(shoot) {
+	if !isInfraAuthHoldEligible(shoot) {
 		return false, nil
 	}
 
-	resourceInfos := infraAuthErrorResourceInfos()
+	resourceInfos := buildInfraAuthScalingTargets()
 
 	if hasInfraAuthError(shoot) {
 		logger.Info("Shoot reports an infra auth/authn error, scaling down and holding dependent resources", "resourceCount", len(resourceInfos))
-		holdScaler := scaler.NewScaler(namespace, resourceInfos, r.Client, r.ScaleGetter, logger, scaler.WithInfraAuthScaleDown())
+		holdScaler := scaler.NewInfraAuthHoldScaler(namespace, resourceInfos, r.Client, r.ScaleGetter, logger)
 		if err := holdScaler.ScaleDown(ctx); err != nil {
 			return true, fmt.Errorf("failed to scale down resources on infra auth error for namespace %s: %w", namespace, err)
 		}
@@ -186,18 +187,21 @@ func (r *Reconciler) reconcileInfraAuthErrorScaleDown(ctx context.Context, names
 
 	// The infra auth error code is absent: release any active hold. We release as soon as the code is gone — even if the shoot is
 	// still failing for an unrelated reason (otherwise a resolved credential problem would keep the resources held
-	// hostage to that unrelated failure). Removing the InfraAuthScaleDownActive marker lets the node-lease prober manage
-	// the resource again, and gardener's now-ungated deploy step restores its replicas.
+	// hostage to that unrelated failure). Removing the InfraAuthScaleDownActive marker (while keeping the saved replicas
+	// annotation) lets the node-lease prober manage the resource again and restore its replicas on the next probe cycle.
+	// We do not rely on gardener's deploy step for the restore: gardener only honours MeltdownProtectionActive, so a
+	// released resource whose reconcile is still gated for another reason would otherwise be stranded at 0.
 	// As a safety net requeue once more to re-check for a quickly-returning error even without a Cluster event.
 	released, err := r.releaseInfraAuthErrorHold(ctx, namespace, resourceInfos, logger)
 	return released, err
 }
 
 // releaseInfraAuthErrorHold removes the InfraAuthScaleDownActive marker from the flagged resources that still carry it.
-// It returns released=true if at least one resource still carried the marker (i.e. a hold was actually released in this
-// pass), so the caller can requeue once more and re-check for a quickly-returning error.
+// It deliberately leaves the saved replicas annotation in place so that the node-lease prober's scale-up path restores
+// the original replica count. It returns released=true if at least one resource still carried the marker (i.e. a hold
+// was actually released in this pass), so the caller can requeue once more and re-check for a quickly-returning error.
 func (r *Reconciler) releaseInfraAuthErrorHold(ctx context.Context, namespace string, resourceInfos []papi.DependentResourceInfo, logger logr.Logger) (bool, error) {
-	patchBytes := fmt.Appendf(nil, "{\"metadata\":{\"annotations\":{\"%s\":null}}}", papi.InfraAuthScaleDownActive)
+	patchBytes := fmt.Appendf(nil, "{\"metadata\":{\"annotations\":{\"%s\":null}}}", scaler.InfraAuthScaleDownActive)
 	released := false
 	for _, info := range resourceInfos {
 		annotations, err := util.GetResourceAnnotations(ctx, r.Client, namespace, info.Ref)
@@ -209,7 +213,7 @@ func (r *Reconciler) releaseInfraAuthErrorHold(ctx context.Context, namespace st
 			}
 			return released, fmt.Errorf("failed to get annotations for resource %s/%s: %w", namespace, info.Ref.Name, err)
 		}
-		if _, ok := annotations[papi.InfraAuthScaleDownActive]; !ok {
+		if _, ok := annotations[scaler.InfraAuthScaleDownActive]; !ok {
 			continue
 		}
 		logger.Info("Releasing infra auth error hold on resource", "resource", info.Ref.Name)

@@ -25,6 +25,7 @@ import (
 
 	papi "github.com/gardener/dependency-watchdog/api/prober"
 	proberpackage "github.com/gardener/dependency-watchdog/internal/prober"
+	"github.com/gardener/dependency-watchdog/internal/prober/scaler"
 	testutil "github.com/gardener/dependency-watchdog/internal/test"
 	"github.com/gardener/dependency-watchdog/internal/util"
 	gardencorev1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
@@ -410,14 +411,14 @@ func testInfraAuthErrorScaleDownAndRecovery(g *WithT, crClient client.Client, re
 	for _, name := range []string{"machine-controller-manager", "cluster-autoscaler"} {
 		deploy := getDeployment(g, crClient, namespace, name)
 		g.Expect(*deploy.Spec.Replicas).To(Equal(int32(0)), "resource %s should be scaled down to 0", name)
-		g.Expect(deploy.Annotations).To(HaveKey(papi.InfraAuthScaleDownActive), "resource %s should carry the infra-auth-scaledown marker", name)
+		g.Expect(deploy.Annotations).To(HaveKey(scaler.InfraAuthScaleDownActive), "resource %s should carry the infra-auth-scaledown marker", name)
 		g.Expect(deploy.Annotations).ToNot(HaveKey(papi.MeltdownProtectionActive), "resource %s must not carry the meltdown-protection annotation on the infra-auth hold", name)
 		g.Expect(deploy.Annotations).To(HaveKey("dependency-watchdog.gardener.cloud/replicas"), "resource %s should carry the replicas annotation", name)
 	}
 	// KCM is untouched: not flagged, so neither scaled nor annotated.
 	kcm := getDeployment(g, crClient, namespace, "kube-controller-manager")
 	g.Expect(*kcm.Spec.Replicas).To(Equal(int32(2)), "kube-controller-manager should not be scaled down")
-	g.Expect(kcm.Annotations).ToNot(HaveKey(papi.InfraAuthScaleDownActive))
+	g.Expect(kcm.Annotations).ToNot(HaveKey(scaler.InfraAuthScaleDownActive))
 	// The prober must keep running during the hold.
 	proberShouldBePresent(g, reconciler, cluster, defaultKCMNodeMonitorGracePeriod, util.GetEffectiveNodeConditionsForWorkers(shoot))
 
@@ -431,7 +432,7 @@ func testInfraAuthErrorScaleDownAndRecovery(g *WithT, crClient client.Client, re
 	g.Expect(result.RequeueAfter).To(Equal(infraAuthErrorRequeueInterval))
 	reassertedMCM := getDeployment(g, crClient, namespace, "machine-controller-manager")
 	g.Expect(*reassertedMCM.Spec.Replicas).To(Equal(int32(0)), "manually scaled-up MCM should be re-scaled down to 0 while the hold is active")
-	g.Expect(reassertedMCM.Annotations).To(HaveKey(papi.InfraAuthScaleDownActive))
+	g.Expect(reassertedMCM.Annotations).To(HaveKey(scaler.InfraAuthScaleDownActive))
 
 	// Recovery (issue-1 case): the infra auth error code clears, but the shoot is still Failed for an unrelated reason.
 	// The hold is tied to the infra auth error specifically, not to overall reconcile success, so it must be RELEASED
@@ -447,7 +448,7 @@ func testInfraAuthErrorScaleDownAndRecovery(g *WithT, crClient client.Client, re
 	for _, name := range []string{"machine-controller-manager", "cluster-autoscaler"} {
 		g.Eventually(func() bool {
 			deploy := getDeployment(g, crClient, namespace, name)
-			_, held := deploy.Annotations[papi.InfraAuthScaleDownActive]
+			_, held := deploy.Annotations[scaler.InfraAuthScaleDownActive]
 			return held
 		}, 10*time.Second, time.Second).Should(BeFalse(), "resource %s hold must be released once the infra auth error clears, even if the shoot is still failing for another reason", name)
 	}
@@ -464,7 +465,7 @@ func testInfraAuthErrorScaleDownAndRecovery(g *WithT, crClient client.Client, re
 	g.Consistently(func() bool {
 		for _, name := range []string{"machine-controller-manager", "cluster-autoscaler"} {
 			deploy := getDeployment(g, crClient, namespace, name)
-			if _, held := deploy.Annotations[papi.InfraAuthScaleDownActive]; held {
+			if _, held := deploy.Annotations[scaler.InfraAuthScaleDownActive]; held {
 				return true
 			}
 		}
