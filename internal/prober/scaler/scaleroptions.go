@@ -22,6 +22,7 @@ type scalerOptions struct {
 	resourceCheckTimeout  *time.Duration
 	resourceCheckInterval *time.Duration
 	scaleResourceBackOff  *time.Duration
+	infraAuthScaleDown    bool
 }
 
 func buildScalerOptions(options ...scalerOption) *scalerOptions {
@@ -48,6 +49,15 @@ func withResourceCheckInterval(interval time.Duration) scalerOption {
 func withScaleResourceBackOff(interval time.Duration) scalerOption {
 	return func(options *scalerOptions) {
 		options.scaleResourceBackOff = &interval
+	}
+}
+
+// withInfraAuthScaleDown marks the scaler as the infra-auth-error hold scaler. A scale-down performed by such a scaler
+// additionally sets the InfraAuthScaleDownActive annotation on each resource. It is unexported; external callers obtain
+// a hold scaler via NewInfraAuthHoldScaler.
+func withInfraAuthScaleDown() scalerOption {
+	return func(options *scalerOptions) {
+		options.infraAuthScaleDown = true
 	}
 }
 

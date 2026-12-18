@@ -20,6 +20,7 @@ type ClusterBuilder struct {
 	nodeMonitorGracePeriod *metav1.Duration
 	rawShoot               bool
 	workerNodeConditions   [][]string
+	dnsDomain              *string
 }
 
 // NewClusterBuilder creates a new instance of ClusterBuilder.
@@ -51,6 +52,12 @@ func (b *ClusterBuilder) WithWorkerNodeConditions(workerNodeConditions [][]strin
 	return b
 }
 
+// WithDNSDomain sets the shoot's external DNS domain (shoot.Spec.DNS.Domain).
+func (b *ClusterBuilder) WithDNSDomain(domain string) *ClusterBuilder {
+	b.dnsDomain = &domain
+	return b
+}
+
 // Build builds the cluster resource.
 func (b *ClusterBuilder) Build() (*gardenerv1alpha1.Cluster, *gardencorev1beta1.Shoot, error) {
 	cloudProfile := gardencorev1beta1.CloudProfile{
@@ -77,6 +84,9 @@ func (b *ClusterBuilder) Build() (*gardenerv1alpha1.Cluster, *gardencorev1beta1.
 		},
 	}
 	shoot := createShoot(seed.Name, b.numWorkers, b.workerNodeConditions, b.nodeMonitorGracePeriod)
+	if b.dnsDomain != nil {
+		shoot.Spec.DNS = &gardencorev1beta1.DNS{Domain: b.dnsDomain}
+	}
 	if b.rawShoot {
 		shootBytes, err := json.Marshal(shoot)
 		if err != nil {
